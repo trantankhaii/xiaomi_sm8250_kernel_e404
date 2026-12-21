@@ -70,6 +70,12 @@ jobs:
           make "${flags[@]}" vendor/pipa_defconfig 2>&1 | tee build-report/configure.log
           cp out/.config build-report/config
           grep -qx CONFIG_KSU=y out/.config
+          # Linux 4.19 generates compile.h from init/Makefile, not make prepare.
+          # Build native consumers first to avoid races with the RKSU unity build.
+          make "${flags[@]}" -j"$(nproc)" init/version.o security/selinux/avc.o 2>&1 | tee build-report/headers.log
+          test -s out/include/generated/compile.h
+          test -s out/security/selinux/flask.h
+          test -s out/security/selinux/av_permissions.h
           make "${flags[@]}" -j"$(nproc)" drivers/kernelsu/ 2>&1 | tee build-report/rksu.log
           grep -E '^CONFIG_(KSU|CPU_FREQ|PM_OPP|LTO_CLANG)=' out/.config || true
           make "${flags[@]}" -j"$(nproc)" Image dtbs 2>&1 | tee build-report/build.log
