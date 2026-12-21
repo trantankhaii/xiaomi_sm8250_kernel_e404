@@ -1,0 +1,99 @@
+name: E404 v0.8 RKSU master compile test (not flashable)
+on:
+  push:
+    branches: [pipa-v0.8-rksu-test]
+    paths: ['.github/workflows/pipa-rksu-test.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pipa-rksu-test-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build-baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout source and pinned KernelSU submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Checkout RKSU master snapshot instead of unavailable gitlink
+        uses: actions/checkout@v4
+        with:
+          repository: rsuntk/KernelSU
+          ref: 078583bef7ff723796f81fa46b073b5f33322fa4
+          path: KernelSU
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify source identity and submodule
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          git -C KernelSU rev-parse HEAD
+          test -f KernelSU/kernel/Kconfig
+          test -f arch/arm64/configs/vendor/pipa_defconfig
+          test -f drivers/kernelsu/Kconfig
+          mkdir -p build-report
+          git rev-parse HEAD > build-report/source-commit.txt
+          git -C KernelSU rev-parse HEAD > build-report/submodules.txt
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bc bison flex libssl-dev libelf-dev libncurses-dev dwarves cpio rsync zstd device-tree-compiler gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi jq curl xz-utils
+      - name: Download official LLVM 22.1.4 for Linux x86_64
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 https://api.github.com/repos/llvm/llvm-project/releases/tags/llvmorg-22.1.4 -o /tmp/llvm-release.json
+          jq -r '.assets[].name' /tmp/llvm-release.json
+          asset=$(jq -cer '[.assets[] | select(.name | test("^(LLVM-22[.]1[.]4-Linux-X64|clang[+]llvm-22[.]1[.]4-x86_64-linux-gnu.*)[.]tar[.]xz$"))] | first // error("No official x86_64 Linux toolchain found")' /tmp/llvm-release.json)
+          url=$(jq -er '.browser_download_url' <<< "$asset")
+          hash=$(jq -r '.digest // empty' <<< "$asset")
+          curl --fail --show-error --location --retry 3 "$url" -o /tmp/llvm.tar.xz
+          if [[ "$hash" == sha256:* ]]; then printf '%s  %s\n' "${hash#sha256:}" /tmp/llvm.tar.xz | sha256sum -c -; else echo "Release API did not provide an asset digest"; fi
+          mkdir -p "$RUNNER_TEMP/llvm"
+          tar -xf /tmp/llvm.tar.xz -C "$RUNNER_TEMP/llvm" --strip-components=1
+          echo "$RUNNER_TEMP/llvm/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/llvm/bin/clang" --version | tee build-report/clang.txt
+          grep -F '22.1.4' build-report/clang.txt
+      - name: Compile baseline PIPA kernel and device trees
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out build-report
+          flags=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-)
+          make "${flags[@]}" vendor/pipa_defconfig 2>&1 | tee build-report/configure.log
+          cp out/.config build-report/config
+          grep -qx CONFIG_KSU=y out/.config
+          make "${flags[@]}" -j"$(nproc)" drivers/kernelsu/ 2>&1 | tee build-report/rksu.log
+          grep -E '^CONFIG_(KSU|CPU_FREQ|PM_OPP|LTO_CLANG)=' out/.config || true
+          make "${flags[@]}" -j"$(nproc)" Image dtbs 2>&1 | tee build-report/build.log
+          test -s out/arch/arm64/boot/Image
+          mkdir -p baseline-artifacts
+          cp out/arch/arm64/boot/Image baseline-artifacts/
+          find out/arch/arm64/boot/dts -type f \( -name 'kona-v2.1.dtb' -o -name 'pipa-sm8250-overlay.dtbo' \) -exec cp {} baseline-artifacts/ \;
+          test -s baseline-artifacts/kona-v2.1.dtb
+          test -s baseline-artifacts/pipa-sm8250-overlay.dtbo
+          (cd baseline-artifacts && sha256sum Image *.dtb *.dtbo > SHA256SUMS)
+          echo 'Raw compile outputs only. NOT an installer and NOT tested for device boot.' > baseline-artifacts/NOT_FLASHABLE.txt
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipa-rksu-test-build-report
+          path: build-report/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload raw baseline compilation outputs
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipa-rksu-test-raw-NOT-FLASHABLE
+          path: baseline-artifacts/
+          if-no-files-found: error
+          retention-days: 7
